@@ -62,14 +62,22 @@ def collect_rows(resolved):
     rows += campaign_rows
     print(f"campaign rows: {len(campaign_rows)}")
 
-    ad_day_rows = fetch_ad_day_rows(
+    cp_day_rows = fetch_cp_day_rows(
         act_id=resolved["meta"]["account_id"],
         token=resolved["meta"]["token"],
         since=daily_since,
         until=daily_until,
     )
-    rows += ad_day_rows
-    print(f"ad_day rows: {len(ad_day_rows)}")
+    rows += cp_day_rows
+    print(f"cp_day rows: {len(cp_day_rows)}")
+
+    ad_rows = fetch_ad_monthly_rows(
+        act_id=resolved["meta"]["account_id"],
+        token=resolved["meta"]["token"],
+        month_ranges=month_ranges,
+    )
+    rows += ad_rows
+    print(f"ad rows: {len(ad_rows)}")
 
     adset_gen_rows = fetch_adset_breakdown_rows(
         act_id=resolved["meta"]["account_id"],
@@ -199,9 +207,9 @@ def get_target_date_ranges():
             "until": yesterday,
         })
 
-    # 過去2ヶ月分
+    # 当月を含めて合計2ヶ月分（月初は過去2ヶ月）
     cursor = current_month_start - timedelta(days=1)
-    for _ in range(2):
+    for _ in range(2 - len(month_ranges)):
         month_start = date(cursor.year, cursor.month, 1)
         next_month_start = (
             date(cursor.year + 1, 1, 1)
@@ -291,7 +299,7 @@ def fetch_campaign_monthly_rows(act_id, token, until):
     return rows
 
 
-def fetch_ad_day_rows(act_id, token, since, until):
+def fetch_cp_day_rows(act_id, token, since, until):
     rows = []
     normalized_act_id = normalize_meta_act_id(act_id)
 
@@ -312,28 +320,52 @@ def fetch_ad_day_rows(act_id, token, since, until):
         time_increment="1",
     )
 
+    groups = {}
     for item in items:
+        day = item["date_start"]
+        group = campaign_group_name(item["campaign_name"])
+        key = (day, group)
         metrics = extract_common_metrics(item)
-        day = item.get("date_start", "")
+        if key not in groups:
+            groups[key] = metrics
+        else:
+            for metric, value in metrics.items():
+                groups[key][metric] += value
 
+    for (day, group), metrics in groups.items():
+        metrics["amount_spent"] = round(metrics["amount_spent"], 2)
         rows.append(make_output_row(
-            media="meta",
-            scope="ad_day",
-            month=to_month(day),
-            day=day,
-            campaign_name=item.get("campaign_name", ""),
-            adset_name="",
-            ad_name="",
-            gender="",
-            age="",
-            publisher_platform="",
-            impressions=metrics["impressions"],
-            link_clicks=metrics["link_clicks"],
-            amount_spent=metrics["amount_spent"],
-            instagram_profile_visits=metrics["instagram_profile_visits"],
-            instagram_profile_follow=metrics["instagram_profile_follow"],
+            media="meta", scope="cp_day", month=to_month(day), day=day,
+            campaign_name=group, adset_name="", ad_name="", gender="",
+            age="", publisher_platform="", **metrics,
         ))
+    return rows
 
+
+def fetch_ad_monthly_rows(act_id, token, month_ranges):
+    rows = []
+    normalized_act_id = normalize_meta_act_id(act_id)
+    for month_range in month_ranges:
+        items = fetch_meta_insights(
+            act_id=normalized_act_id,
+            token=token,
+            since=month_range["since"],
+            until=month_range["until"],
+            level="ad",
+            fields=[
+                "campaign_name", "adset_name", "ad_name",
+                "impressions", "inline_link_clicks", "spend",
+                "instagram_profile_visits", "instagram_profile_follow",
+            ],
+            time_increment="monthly",
+        )
+        for item in items:
+            rows.append(make_output_row(
+                media="meta", scope="ad", month=month_range["label"], day="",
+                campaign_name=item["campaign_name"], adset_name=item["adset_name"],
+                ad_name=item["ad_name"], gender="", age="", publisher_platform="",
+                **extract_common_metrics(item),
+            ))
     return rows
 
 
@@ -672,7 +704,7 @@ def previous_report_height(book, title, new_height):
         for row in values[1:]:
             if len(row) < 3 or row[0] != "meta":
                 break
-            if row[1] not in {"campaign", "ad_day", "adset_gen", "adset_age", "adset_pf"}:
+            if row[1] not in {"campaign", "ad_day", "cp_day", "ad", "adset_gen", "adset_age", "adset_pf"}:
                 break
             height += 1
     if any(any(cell != "" for cell in row) for row in values[height:new_height]):
@@ -773,10 +805,11 @@ def write_to_sheet(book, title, rows, lease):
 def sort_rows(rows):
     scope_order = {
         "campaign": 0,
-        "ad_day": 1,
-        "adset_gen": 2,
-        "adset_age": 3,
-        "adset_pf": 4,
+        "cp_day": 1,
+        "ad": 2,
+        "adset_gen": 3,
+        "adset_age": 4,
+        "adset_pf": 5,
     }
 
     def sort_key(row):
