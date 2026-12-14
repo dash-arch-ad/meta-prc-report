@@ -50,7 +50,11 @@ def main():
         print("Export skipped: another run owns the destination.")
         return
     try:
-        rows = collect_rows(resolved)
+        rows, failed_scopes = collect_rows(resolved)
+        if failed_scopes:
+            kept = previous_scope_rows(book, dest["worksheet_name"], failed_scopes)
+            print(f"WARNING: kept previous sheet rows for {', '.join(sorted(failed_scopes))}: {len(kept)} rows")
+            rows = sort_rows(rows + kept)
         write_to_sheet(book, dest["worksheet_name"], rows, lease)
     except BaseException:
         release_lease(book, lease)
@@ -82,45 +86,34 @@ def collect_rows(resolved):
     rows += cp_day_rows
     print(f"cp_day rows: {len(cp_day_rows)}")
 
-    ad_rows = fetch_ad_monthly_rows(
-        act_id=resolved["meta"]["account_id"],
-        token=resolved["meta"]["token"],
-        month_ranges=month_ranges,
-    )
-    rows += ad_rows
-    print(f"ad rows: {len(ad_rows)}")
+    failed_scopes = set()
+    act_id = resolved["meta"]["account_id"]
+    token = resolved["meta"]["token"]
 
-    adset_gen_rows = fetch_adset_breakdown_rows(
-        act_id=resolved["meta"]["account_id"],
-        token=resolved["meta"]["token"],
-        month_ranges=month_ranges,
-        breakdown="gender",
-        scope_name="adset_gen",
-    )
-    rows += adset_gen_rows
-    print(f"adset_gen rows: {len(adset_gen_rows)}")
+    detail_scopes = [
+        ("ad", lambda fields: fetch_ad_monthly_rows(
+            act_id=act_id, token=token, month_ranges=month_ranges,
+            fields=fields, retry_waits=SOFT_RETRY_WAITS)),
+        ("adset_gen", lambda fields: fetch_adset_breakdown_rows(
+            act_id, token, month_ranges, "gender", "adset_gen",
+            fields=fields, retry_waits=SOFT_RETRY_WAITS)),
+        ("adset_age", lambda fields: fetch_adset_breakdown_rows(
+            act_id, token, month_ranges, "age", "adset_age",
+            fields=fields, retry_waits=SOFT_RETRY_WAITS)),
+        ("adset_pf", lambda fields: fetch_adset_breakdown_rows(
+            act_id, token, month_ranges, "publisher_platform", "adset_pf",
+            fields=fields, retry_waits=SOFT_RETRY_WAITS)),
+    ]
+    for scope, fetch in detail_scopes:
+        scope_rows = fetch_scope_safely(scope, fetch)
+        if scope_rows is None:
+            failed_scopes.add(scope)
+            print(f"{scope} rows: FAILED (previous rows will be kept)")
+        else:
+            rows += scope_rows
+            print(f"{scope} rows: {len(scope_rows)}")
 
-    adset_age_rows = fetch_adset_breakdown_rows(
-        act_id=resolved["meta"]["account_id"],
-        token=resolved["meta"]["token"],
-        month_ranges=month_ranges,
-        breakdown="age",
-        scope_name="adset_age",
-    )
-    rows += adset_age_rows
-    print(f"adset_age rows: {len(adset_age_rows)}")
-
-    # 配信面別は Meta 側で失敗が続くことがあるため、段階的に取得を試みる。
-    # どうしても取れない場合は配信面別だけ省き、他のデータは書き込む。
-    adset_pf_rows = fetch_adset_pf_rows_safely(
-        act_id=resolved["meta"]["account_id"],
-        token=resolved["meta"]["token"],
-        month_ranges=month_ranges,
-    )
-    rows += adset_pf_rows
-    print(f"adset_pf rows: {len(adset_pf_rows)}")
-
-    return sort_rows(rows)
+    return sort_rows(rows), failed_scopes
 
 
 def load_secret():
@@ -353,7 +346,14 @@ def fetch_cp_day_rows(act_id, token, since, until):
     return rows
 
 
-def fetch_ad_monthly_rows(act_id, token, month_ranges):
+AD_FIELDS = [
+    "campaign_name", "adset_name", "ad_name",
+    "impressions", "inline_link_clicks", "spend",
+    "instagram_profile_visits", "instagram_profile_follow",
+]
+
+
+def fetch_ad_monthly_rows(act_id, token, month_ranges, fields=None, retry_waits=None):
     rows = []
     normalized_act_id = normalize_meta_act_id(act_id)
     for month_range in month_ranges:
@@ -363,12 +363,9 @@ def fetch_ad_monthly_rows(act_id, token, month_ranges):
             since=month_range["since"],
             until=month_range["until"],
             level="ad",
-            fields=[
-                "campaign_name", "adset_name", "ad_name",
-                "impressions", "inline_link_clicks", "spend",
-                "instagram_profile_visits", "instagram_profile_follow",
-            ],
+            fields=resolve_fields(AD_FIELDS, fields),
             time_increment="monthly",
+            retry_waits=retry_waits,
         )
         for item in items:
             rows.append(make_output_row(
@@ -392,31 +389,43 @@ ADSET_BREAKDOWN_FIELDS = [
 INSTAGRAM_FIELDS = ("instagram_profile_visits", "instagram_profile_follow")
 
 
-def fetch_adset_pf_rows_safely(act_id, token, month_ranges):
-    rows = []
-    for month_range in month_ranges:
-        label = month_range["label"]
-        # 1) 通常どおり全項目で取得（短めの再試行）
-        try:
-            rows += fetch_adset_breakdown_rows(
-                act_id, token, [month_range], "publisher_platform", "adset_pf",
-                retry_waits=[30, 60],
-            )
-            continue
-        except ExportError as exc:
-            print(f"adset_pf {label}: full fields failed ({exc}). Trying without Instagram fields.")
-        # 2) Instagram 系の項目を外して取得（その2項目は 0 になる）
-        try:
-            fields = [f for f in ADSET_BREAKDOWN_FIELDS if f not in INSTAGRAM_FIELDS]
-            rows += fetch_adset_breakdown_rows(
-                act_id, token, [month_range], "publisher_platform", "adset_pf",
-                fields=fields, retry_waits=[30, 60],
-            )
-            print(f"adset_pf {label}: fetched without Instagram fields (set to 0).")
-            continue
-        except ExportError as exc:
-            print(f"WARNING: adset_pf {label} skipped ({exc}).")
-    return rows
+SOFT_RETRY_WAITS = [30, 60]
+
+
+def fetch_scope_safely(scope, fetch):
+    """Returns rows, or None if the scope could not be fetched at all."""
+    try:
+        return fetch(None)
+    except ExportError as exc:
+        print(f"{scope}: full fields failed ({exc}). Trying without Instagram fields.")
+    try:
+        rows = fetch("no_instagram")
+        print(f"{scope}: fetched without Instagram fields (set to 0).")
+        return rows
+    except ExportError as exc:
+        print(f"WARNING: {scope} could not be fetched ({exc}).")
+        return None
+
+
+def resolve_fields(base_fields, fields):
+    if fields == "no_instagram":
+        return [f for f in base_fields if f not in INSTAGRAM_FIELDS]
+    return fields or base_fields
+
+
+def previous_scope_rows(book, title, scopes):
+    """Read the current sheet and return its rows for the given scopes."""
+    escaped = title.replace("'", "''")
+    try:
+        result = book.values_get(f"'{escaped}'!A:O", params={"valueRenderOption": "FORMATTED_VALUE"})
+    except Exception:
+        print("WARNING: could not read previous rows; failed scopes will be empty.")
+        return []
+    kept = []
+    for row in result.get("values", [])[1:]:
+        if len(row) >= 2 and row[0] == "meta" and row[1] in scopes:
+            kept.append((list(row) + [""] * len(HEADER))[:len(HEADER)])
+    return kept
 
 
 def fetch_adset_breakdown_rows(act_id, token, month_ranges, breakdown, scope_name,
@@ -431,7 +440,7 @@ def fetch_adset_breakdown_rows(act_id, token, month_ranges, breakdown, scope_nam
             since=month_range["since"],
             until=month_range["until"],
             level="adset",
-            fields=fields or ADSET_BREAKDOWN_FIELDS,
+            fields=resolve_fields(ADSET_BREAKDOWN_FIELDS, fields),
             time_increment="monthly",
             breakdowns=[breakdown],
             retry_waits=retry_waits,
