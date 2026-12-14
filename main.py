@@ -110,12 +110,12 @@ def collect_rows(resolved):
     rows += adset_age_rows
     print(f"adset_age rows: {len(adset_age_rows)}")
 
-    adset_pf_rows = fetch_adset_breakdown_rows(
+    # 配信面別は Meta 側で失敗が続くことがあるため、段階的に取得を試みる。
+    # どうしても取れない場合は配信面別だけ省き、他のデータは書き込む。
+    adset_pf_rows = fetch_adset_pf_rows_safely(
         act_id=resolved["meta"]["account_id"],
         token=resolved["meta"]["token"],
         month_ranges=month_ranges,
-        breakdown="publisher_platform",
-        scope_name="adset_pf",
     )
     rows += adset_pf_rows
     print(f"adset_pf rows: {len(adset_pf_rows)}")
@@ -380,7 +380,47 @@ def fetch_ad_monthly_rows(act_id, token, month_ranges):
     return rows
 
 
-def fetch_adset_breakdown_rows(act_id, token, month_ranges, breakdown, scope_name):
+ADSET_BREAKDOWN_FIELDS = [
+    "campaign_name",
+    "adset_name",
+    "impressions",
+    "inline_link_clicks",
+    "spend",
+    "instagram_profile_visits",
+    "instagram_profile_follow",
+]
+INSTAGRAM_FIELDS = ("instagram_profile_visits", "instagram_profile_follow")
+
+
+def fetch_adset_pf_rows_safely(act_id, token, month_ranges):
+    rows = []
+    for month_range in month_ranges:
+        label = month_range["label"]
+        # 1) 通常どおり全項目で取得（短めの再試行）
+        try:
+            rows += fetch_adset_breakdown_rows(
+                act_id, token, [month_range], "publisher_platform", "adset_pf",
+                retry_waits=[30, 60],
+            )
+            continue
+        except ExportError as exc:
+            print(f"adset_pf {label}: full fields failed ({exc}). Trying without Instagram fields.")
+        # 2) Instagram 系の項目を外して取得（その2項目は 0 になる）
+        try:
+            fields = [f for f in ADSET_BREAKDOWN_FIELDS if f not in INSTAGRAM_FIELDS]
+            rows += fetch_adset_breakdown_rows(
+                act_id, token, [month_range], "publisher_platform", "adset_pf",
+                fields=fields, retry_waits=[30, 60],
+            )
+            print(f"adset_pf {label}: fetched without Instagram fields (set to 0).")
+            continue
+        except ExportError as exc:
+            print(f"WARNING: adset_pf {label} skipped ({exc}).")
+    return rows
+
+
+def fetch_adset_breakdown_rows(act_id, token, month_ranges, breakdown, scope_name,
+                               fields=None, retry_waits=None):
     rows = []
     normalized_act_id = normalize_meta_act_id(act_id)
 
@@ -391,17 +431,10 @@ def fetch_adset_breakdown_rows(act_id, token, month_ranges, breakdown, scope_nam
             since=month_range["since"],
             until=month_range["until"],
             level="adset",
-            fields=[
-                "campaign_name",
-                "adset_name",
-                "impressions",
-                "inline_link_clicks",
-                "spend",
-                "instagram_profile_visits",
-                "instagram_profile_follow",
-            ],
+            fields=fields or ADSET_BREAKDOWN_FIELDS,
             time_increment="monthly",
             breakdowns=[breakdown],
+            retry_waits=retry_waits,
         )
 
         for item in items:
@@ -460,14 +493,15 @@ def api_json(service, method, url, **kwargs):
     return data
 
 
-def api_json_with_retry(service, method, url, **kwargs):
-    for attempt, wait in enumerate([*META_RETRY_WAITS, None], start=1):
+def api_json_with_retry(service, method, url, retry_waits=None, **kwargs):
+    waits = META_RETRY_WAITS if retry_waits is None else retry_waits
+    for attempt, wait in enumerate([*waits, None], start=1):
         try:
             return api_json(service, method, url, **kwargs)
         except MetaTransientError as exc:
             if wait is None:
                 raise
-            print(f"{exc} Retrying in {wait}s (attempt {attempt}/{len(META_RETRY_WAITS)}).")
+            print(f"{exc} Retrying in {wait}s (attempt {attempt}/{len(waits)}).")
             time.sleep(wait)
 
 
@@ -527,7 +561,7 @@ def next_cursor(data, endpoint):
     return after[0]
 
 
-def fetch_meta_insights(act_id, token, since, until, level, fields, time_increment, breakdowns=None, date_preset=None):
+def fetch_meta_insights(act_id, token, since, until, level, fields, time_increment, breakdowns=None, date_preset=None, retry_waits=None):
     url = f"https://graph.facebook.com/{META_API_VERSION}/{act_id}/insights"
     params = {
         "level": level,
@@ -545,7 +579,7 @@ def fetch_meta_insights(act_id, token, since, until, level, fields, time_increme
     all_rows = []
     seen = set()
     while True:
-        data = api_json_with_retry("Meta API", "GET", url, headers=headers, params=params)
+        data = api_json_with_retry("Meta API", "GET", url, retry_waits=retry_waits, headers=headers, params=params)
         if not isinstance(data, dict) or not isinstance(data.get("data"), list):
             raise ExportError("Meta returned an invalid data array.")
         for row in data["data"]:
