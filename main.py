@@ -25,6 +25,17 @@ class ExportError(Exception):
     """Safe for logs. Messages contain only fixed labels and validated numbers."""
 
 
+class MetaTransientError(ExportError):
+    """A Meta error that is expected to clear on retry."""
+
+
+# Meta の一時的エラー（再試行で解消するもの）
+META_TRANSIENT_CODES = {1, 2, 4, 17, 341, 613, 80000, 80004}
+META_TRANSIENT_SUBCODES = {1504043, 1504022, 2490547}
+# 再試行までの待ち時間（秒）。合計で最大約7.5分待つ
+META_RETRY_WAITS = [30, 60, 120, 240]
+
+
 def main():
     print("=== Start Meta Export ===")
     config = load_secret()
@@ -425,7 +436,7 @@ def api_json(service, method, url, **kwargs):
     try:
         response = requests.request(method, url, timeout=180, allow_redirects=False, **kwargs)
     except requests.RequestException:
-        raise ExportError(f"{service} connection failed.") from None
+        raise MetaTransientError(f"{service} connection failed.") from None
     status = response.status_code
     try:
         data = response.json()
@@ -435,12 +446,29 @@ def api_json(service, method, url, **kwargs):
     if not 200 <= status < 300 or has_error:
         error = data.get("error") if has_error else None
         details = ""
+        transient = status >= 500
         if isinstance(error, dict):
             for key in ("code", "error_subcode"):
                 if type(error.get(key)) is int:
                     details += f", {key}={error[key]}"
-        raise ExportError(f"{service} failed (HTTP {status}{details}).")
+            if (error.get("is_transient") is True
+                    or error.get("code") in META_TRANSIENT_CODES
+                    or error.get("error_subcode") in META_TRANSIENT_SUBCODES):
+                transient = True
+        error_class = MetaTransientError if transient else ExportError
+        raise error_class(f"{service} failed (HTTP {status}{details}).")
     return data
+
+
+def api_json_with_retry(service, method, url, **kwargs):
+    for attempt, wait in enumerate([*META_RETRY_WAITS, None], start=1):
+        try:
+            return api_json(service, method, url, **kwargs)
+        except MetaTransientError as exc:
+            if wait is None:
+                raise
+            print(f"{exc} Retrying in {wait}s (attempt {attempt}/{len(META_RETRY_WAITS)}).")
+            time.sleep(wait)
 
 
 def valid_count(value):
@@ -517,7 +545,7 @@ def fetch_meta_insights(act_id, token, since, until, level, fields, time_increme
     all_rows = []
     seen = set()
     while True:
-        data = api_json("Meta API", "GET", url, headers=headers, params=params)
+        data = api_json_with_retry("Meta API", "GET", url, headers=headers, params=params)
         if not isinstance(data, dict) or not isinstance(data.get("data"), list):
             raise ExportError("Meta returned an invalid data array.")
         for row in data["data"]:
